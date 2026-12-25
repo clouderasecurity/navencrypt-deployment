@@ -1,10 +1,10 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 #
 ###########SUMMARY#############
 #
 # ./navencrypt-clean
 #
-# Simple tool to clean up inactive encrypted directories. Performs the exact 
+# Simple tool to clean up inactive encrypted directories. Performs the exact
 # opposite operation from a 'navencrypt-prepare' call. Requires root access.
 #
 # Usage: navencrypt-clean ['navencrypt-prepare'd storage directory]
@@ -31,84 +31,116 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from json import load, dump
-from sys import argv, exit
-from re import split
-from os import remove, getuid
-from subprocess import call
+import os
+import re
+import sys
+import tempfile
+from json import dump, load
+
+
+def _atomic_write(target_path, write_fn):
+    """Write via a temporary file in the same directory and atomically replace."""
+    target_dir = os.path.dirname(os.path.abspath(target_path))
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir)
+    try:
+        with os.fdopen(fd, 'w') as tmp_file:
+            write_fn(tmp_file)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
 
 def clean_control(target_to_remove, control_file):
-    print '\tCleaning control file...'
+    print('\tCleaning control file...')
     try:
-        f = open(control_file, 'r')
-        control = load(f)
-        for target in control['keys']['targets']:
-            if target['name'] == target_to_remove:
-                control['keys']['targets'].remove(target)
-        f.close()
-        f = open(control_file, 'w') # overwrite original file
-        dump(control, f, indent=4, separators=(',', ': '))
-    except IOError as e:
-        print '!! Could not open control file. Are you root?'
-        exit(1)
-    except:
-        print '!! Could not clean control file. Unexpected error.'
+        with open(control_file, 'r') as f:
+            control = load(f)
+
+        control['keys']['targets'] = [
+            target for target in control['keys']['targets']
+            if target.get('name') != target_to_remove
+        ]
+
+        _atomic_write(
+            control_file,
+            lambda f: dump(control, f, indent=4, separators=(',', ': '))
+        )
+    except IOError:
+        print('!! Could not open control file. Are you root?')
+        sys.exit(1)
+    except Exception:
+        print('!! Could not clean control file. Unexpected error.')
         raise
-    else:
-        f.close()
     return 0
+
 
 def clean_ztab(target_to_remove, ztab_file):
-    print '\tCleaning ztab file...'
+    print('\tCleaning ztab file...')
     try:
-        f = open(ztab_file, 'r')
-        ztab_contents = f.readlines()
-        f.close()
-        f = open(ztab_file, 'w') # overwrite file
+        with open(ztab_file, 'r') as f:
+            ztab_contents = f.readlines()
+
+        filtered_lines = []
         for line in ztab_contents:
-            if split('\s', line)[1] != target_to_remove:
-                f.write(line)
-    except IOError as e:
-        print '!! Could not open ztab file. Are you root?'
-        exit(1)
-    except:
-        print '!! Could not clean ztab file. Unexpected error.'
+            parts = re.split(r'\s+', line.strip())
+            if len(parts) < 2 or parts[1] != target_to_remove:
+                filtered_lines.append(line)
+
+        _atomic_write(ztab_file, lambda f: f.writelines(filtered_lines))
+    except IOError:
+        print('!! Could not open ztab file. Are you root?')
+        sys.exit(1)
+    except Exception:
+        print('!! Could not clean ztab file. Unexpected error.')
         raise
-    else:
-        f.close()
     return 0
 
+
 def clean_deposits(target_to_remove, deposits_dir):
-    print '\tCleaning deposits directory...'
+    print('\tCleaning deposits directory...')
     try:
-        s = split('/', target_to_remove)
-        deposits_file = '.'.join(s)[1:] # kinda hacky, adds period at front
-        remove(deposits_dir + '/' + deposits_file)
-    except:
-        print '!! Could not clean deposits directory. Unexpected error.'
+        normalized = target_to_remove.strip('/').replace('/', '.')
+        deposits_file = os.path.basename(normalized)
+        if not deposits_file:
+            raise ValueError('Invalid target directory name.')
+
+        base_dir = os.path.realpath(deposits_dir)
+        full_path = os.path.realpath(os.path.join(base_dir, deposits_file))
+        if not full_path.startswith(base_dir + os.sep):
+            raise ValueError('Resolved deposit path escapes deposits directory.')
+
+        if os.path.exists(full_path):
+            os.remove(full_path)
+    except Exception:
+        print('!! Could not clean deposits directory. Unexpected error.')
         raise
     return 0
+
 
 def main(argv):
     if len(argv) != 1:
-        print 'usage: navencrypt-clean [\'navencrypt-prepare\'d storage directory]'
-        exit(1)
-    
-    if getuid() != 0:
-        print '!! Please run as root.'
-        exit(1)
-    
+        print("usage: navencrypt-clean ['navencrypt-prepare'd storage directory]")
+        sys.exit(1)
+
+    if os.getuid() != 0:
+        print('!! Please run as root.')
+        sys.exit(1)
+
     control_file = '/etc/navencrypt/control'
     ztab_file = '/etc/navencrypt/ztab'
     deposits_dir = '/etc/navencrypt/keytrustee/deposits'
-    
-    print 'Cleaning \'{0}\' from Navencrypt configuration...'.format(argv[0])
+
+    print("Cleaning '{0}' from Navencrypt configuration...".format(argv[0]))
     clean_control(argv[0], control_file)
     clean_ztab(argv[0], ztab_file)
     clean_deposits(argv[0], deposits_dir)
-    print 'Done!'
-    
+    print('Done!')
+
     return 0
 
-if __name__ == "__main__":
-    main(argv[1:])
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
