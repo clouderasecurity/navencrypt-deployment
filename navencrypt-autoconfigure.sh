@@ -58,7 +58,7 @@ insecure="false"
 password_file="/root/navencrypt-password"
 
 function err {
-    printf "\n\x1b[31mError:\x1b[0m $@\n"
+    printf "\n\x1b[31mError:\x1b[0m %s\n" "$*"
     exit 1
 }
 
@@ -79,124 +79,141 @@ function printBanner {
 }
 
 function createRandomPassword {
-    test -f $password_file && return
-    printf "Creating a password file at '$password_file'\n"
-    tr -dc A-Za-z0-9_ < /dev/urandom | head -c 30 | tee $password_file &>/dev/null
-    chown root:root $password_file
-    chmod 400 $password_file
-    if [[ ! -f $password_file ]]; then
+    test -f "$password_file" && return
+    printf "Creating a password file at '%s'\n" "$password_file"
+    (
+        umask 077
+        tr -dc 'A-Za-z0-9_' < /dev/urandom | head -c 30 > "$password_file"
+    )
+    if [[ ! -f "$password_file" ]]; then
         err "Password file ($password_file) could not be created. Please make sure that directory exists."
     fi
+    chown root:root "$password_file"
+    chmod 400 "$password_file"
 }
 
 function verifyConnectivity {
-    which curl &>/dev/null || err "curl needs to be installed in order to determine connectivity."
-    printf "Checking connectivity to the '$@' keystore..."
-    curl http://$@ &>/dev/null || err "Couldn't connect to keyserver over port 80. Check connectivity to '$@'."
-    curl -k https://$@/?a=fingerprint &>/dev/null || err "Couldn't connect to keyserver over port 443. Check connectivity to '$@'."
+    local target_host="$1"
+    command -v curl &>/dev/null || err "curl needs to be installed in order to determine connectivity."
+    printf "Checking connectivity to the '%s' keystore..." "$target_host"
+    curl -sSf "http://${target_host}" &>/dev/null || err "Couldn't connect to keyserver over port 80. Check connectivity to '${target_host}'."
+
+    local curl_args=(-sSf)
+    if [[ "$insecure" = "true" ]]; then
+        curl_args+=(-k)
+    fi
+    curl "${curl_args[@]}" "https://${target_host}/?a=fingerprint" &>/dev/null || err "Couldn't connect to keyserver over port 443. Check connectivity to '${target_host}'."
     printf " connection verified.\n"
 }
 
 function registerClient {
     test -f /etc/navencrypt/keytrustee/clientname && printf "Client is already registered. Skipping registration.\n" && return
-    test -z $keyserver && err "No key server specified for registration."
-    test -z $org && err "No organization specified for registration with [$keyserver] server."
-    test -z $auth && err "No authorization code specified for registration against the [$org] organization."
-    verifyConnectivity $keyserver
+    test -z "$keyserver" && err "No key server specified for registration."
+    test -z "$org" && err "No organization specified for registration with [$keyserver] server."
+    test -z "$auth" && err "No authorization code specified for registration against the [$org] organization."
+    verifyConnectivity "$keyserver"
 
-    register_command="navencrypt register -s $keyserver -t single-passphrase"
-    test -z $org || register_command="$register_command -o $org"
-    test -z $auth || register_command="$register_command --auth=$auth"
-    test $insecure = "true" && register_command="$register_command --skip-ssl-check"
+    local register_args=(register -s "$keyserver" -t single-passphrase)
+    if [[ -n "$org" ]]; then
+        register_args+=(-o "$org")
+    fi
+    if [[ -n "$auth" ]]; then
+        register_args+=(--auth="$auth")
+    fi
+    if [[ "$insecure" = "true" ]]; then
+        register_args+=(--skip-ssl-check)
+    fi
 
-    printf "Registering client with keyserver [$keyserver]...\n"
-    printf "$(cat $password_file)\n$(cat $password_file)" | $register_command | tail -n+3
-    if [[ $? -ne 0 ]]; then
+    printf "Registering client with keyserver [%s]...\n" "$keyserver"
+    local password
+    password="$(<"$password_file")"
+    if ! printf "%s\n%s\n" "$password" "$password" | navencrypt "${register_args[@]}" | tail -n+3; then
         err "Could not register with keyserver [$keyserver]. Please check command output for more information."
     fi
 }
 
 function prepareClient {
-    test ${#storage[@]} -eq ${#mount[@]} || err "Unequal number of storage/mount locations."
-    test ${#storage[@]} -eq 0 && printf "No mount/storage locations specified. Skipping prepare step.\n" && return
+    test "${#storage[@]}" -eq "${#mount[@]}" || err "Unequal number of storage/mount locations."
+    test "${#storage[@]}" -eq 0 && printf "No mount/storage locations specified. Skipping prepare step.\n" && return
 
     local count=0
     while [[ $count -lt ${#storage[@]} ]]; do
-        grep "${storage[$count]}\\s" /etc/navencrypt/ztab &>/dev/null || grep "${mount[$count]}\\s" /etc/navencrypt/ztab &>/dev/null
-        if [[ $? -ne 0 ]]; then
-            printf "Mounting encrypted partition at [${storage[$count]}], storage at [${mount[$count]}]\n"
-            test -L ${storage[$count]} && storage="$(ls ${storage[$count]} | xargs readlink -f)" && printf "\t- You specified a symbolic link. Setting new storage target to [${storage[$count]}].\n"
-
-            if [[ -b ${storage[$count]} ]]; then
-                printf "\t- Block device specified. Cleaning device.\n"
-                dd if=/dev/zero of=${storage[$count]} bs=1M count=1 &>/dev/null
-            else
-                test -d ${storage[$count]} || mkdir -p ${storage[$count]} && printf "\t- Storage directory [${storage[$count]}] created.\n"
+        if ! grep -qF "${storage[$count]}" /etc/navencrypt/ztab 2>/dev/null && ! grep -qF "${mount[$count]}" /etc/navencrypt/ztab 2>/dev/null; then
+            printf "Mounting encrypted partition at [%s], storage at [%s]\n" "${storage[$count]}" "${mount[$count]}"
+            if [[ -L "${storage[$count]}" ]]; then
+                storage[count]="$(readlink -f -- "${storage[$count]}")"
+                printf "\t- You specified a symbolic link. Setting new storage target to [%s].\n" "${storage[$count]}"
             fi
-            test -d ${mount[$count]} || mkdir -p ${mount[$count]} && printf "\t- Directory [${mount[$count]}] created.\n"
 
-            prepare_command="navencrypt-prepare ${storage[$count]} ${mount[$count]}"
-            cat $password_file | eval "$prepare_command"
-            if [[ $? -ne 0 ]]; then
+            if [[ -b "${storage[$count]}" ]]; then
+                printf "\t- Block device specified. Cleaning device.\n"
+                dd if=/dev/zero of="${storage[$count]}" bs=1M count=1 &>/dev/null
+            else
+                if [[ ! -d "${storage[$count]}" ]]; then
+                    mkdir -p -- "${storage[$count]}" && printf "\t- Storage directory [%s] created.\n" "${storage[$count]}"
+                fi
+            fi
+            if [[ ! -d "${mount[$count]}" ]]; then
+                mkdir -p -- "${mount[$count]}" && printf "\t- Directory [%s] created.\n" "${mount[$count]}"
+            fi
+
+            if ! navencrypt-prepare "${storage[$count]}" "${mount[$count]}" < "$password_file"; then
                 err "Could not prepare directory. Please check command output for more information."
             fi
             printf "\n"
         fi
-        let count=count+1
+        ((count++))
     done
 }
 
 function encryptData {
-    test ${#to_encrypt[@]} -eq 0 && printf "No targets specified for encryption. Skipping encryption step.\n" && return
-    test ${#to_encrypt[@]} -eq ${#mount[@]} || err "Unequal number of mount locations and encryption targets. These values need to correspond 1:1."
-    test ${#to_encrypt[@]} -eq ${#category[@]} || err "Unequal number of encryption targets and ACL categories. These values need to correspond 1:1."
+    test "${#to_encrypt[@]}" -eq 0 && printf "No targets specified for encryption. Skipping encryption step.\n" && return
+    test "${#to_encrypt[@]}" -eq "${#mount[@]}" || err "Unequal number of mount locations and encryption targets. These values need to correspond 1:1."
+    test "${#to_encrypt[@]}" -eq "${#category[@]}" || err "Unequal number of encryption targets and ACL categories. These values need to correspond 1:1."
 
     local count=0
     while [[ $count -lt ${#to_encrypt[@]} ]]; do
-        if [[ -L ${to_encrypt[$count]} ]]; then
-            printf "Skipping encryption of [${to_encrypt[$count]}], as it's already a symbolic link.\n"
+        if [[ -L "${to_encrypt[$count]}" ]]; then
+            printf "Skipping encryption of [%s], as it's already a symbolic link.\n" "${to_encrypt[$count]}"
         else
-            test -d ${to_encrypt[$count]} || mkdir -p ${to_encrypt[$count]} && printf "Target [${to_encrypt[$count]}] does not exist, creating directory."
-            printf "Encrypting target [${to_encrypt[$count]}]\n"
-            encrypt_command="navencrypt-move encrypt @${category[$count]} ${to_encrypt[$count]} ${mount[$count]}"
-            cat $password_file | eval "$encrypt_command"
-            if [[ $? -ne 0 ]]; then
+            if [[ ! -d "${to_encrypt[$count]}" ]]; then
+                mkdir -p -- "${to_encrypt[$count]}" && printf "Target [%s] does not exist, creating directory.\n" "${to_encrypt[$count]}"
+            fi
+            printf "Encrypting target [%s]\n" "${to_encrypt[$count]}"
+            if ! navencrypt-move encrypt "@${category[$count]}" "${to_encrypt[$count]}" "${mount[$count]}" < "$password_file"; then
                 err "Could not encrypt object '${to_encrypt[$count]}'. Please check command output for more information."
             fi
         fi
-        let count=$count+1
+        ((count++))
     done
 }
 
 function addRules {
-    test ${#acl_binary[@]} -eq ${#category[@]} || err "Unequal number of ACL processes and ACL categories. These values need to correspond 1:1."
+    test "${#acl_binary[@]}" -eq "${#category[@]}" || err "Unequal number of ACL processes and ACL categories. These values need to correspond 1:1."
 
     local count=0
     while [[ $count -lt ${#acl_binary[@]} ]]; do
-        cat $password_file | navencrypt acl --list | grep -r "${category[$count]}.*${acl_binary[$count]}" &>/dev/null
-        if [[ $? -ne 0 ]]; then
-            printf "Creating ACL rule for target [${acl_binary[$count]}], under the [@${category[$count]}] category\n"
-            acl_command="navencrypt acl --add -r \"ALLOW @${category[$count]} * ${acl_binary[$count]}\""
-            cat $password_file | eval "$acl_command" | tail -n+2
-            if [[ $? -ne 0 ]]; then
+        if ! navencrypt acl --list < "$password_file" | grep -qE "${category[$count]}.*${acl_binary[$count]}"; then
+            printf "Creating ACL rule for target [%s], under the [@%s] category\n" "${acl_binary[$count]}" "${category[$count]}"
+            if ! navencrypt acl --add -r "ALLOW @${category[$count]} * ${acl_binary[$count]}" < "$password_file" | tail -n+2; then
                 err "Could not add ACL for binary '${acl_binary[$count]}'. Please check command output for more information."
             fi
         fi
-        let count=$count+1
+        ((count++))
     done
 }
 
 function main {
     printBanner
-    test $UID -eq 0 || err "Please run with administrative privileges."
-    which navencrypt &>/dev/null || err "Please install Navencrypt before continuing."
+    test "$UID" -eq 0 || err "Please run with administrative privileges."
+    command -v navencrypt &>/dev/null || err "Please install Navencrypt before continuing."
     printf "\n"
     createRandomPassword
     registerClient
     prepareClient
     encryptData
     addRules
-    printf "\nCompleted! Your Navencrypt password can be found at: $password_file\n"
+    printf "\nCompleted! Your Navencrypt password can be found at: %s\n" "$password_file"
 }
 
 main
